@@ -84,15 +84,28 @@ jobs:
         run: |
           set -euo pipefail
 
+          # Smoke test: orionld must start (all shared libs resolved) and print its version.
+          # The option parser prints the usage and still exits 0 on a wrong option, so the
+          # output is checked as well as the exit code.
           echo "::group::Smoke test"
-          docker run --rm --entrypoint orionld "$IMAGE" -version
+          out=$(docker run --rm --entrypoint orionld "$IMAGE" --version 2>&1)
+          echo "$out"
           echo "::endgroup::"
+          if echo "$out" | grep -qE "not recognized|Usage:"; then
+            echo "::error::orionld --version did not print the version"
+            exit 1
+          fi
 
+          # Some files in /usr/lib64 (FIPS .hmac) are not readable by the runner user:
+          # extract the tar stream as root and then make the tree readable.
           work=$(mktemp -d)
           cid=$(docker create "$IMAGE")
-          docker cp "$cid":/usr/bin/orionld "$work/orionld"
-          docker cp "$cid":/usr/lib64 "$work/lib64"
+          mkdir -p "$work/bin"
+          docker cp "$cid":/usr/bin/orionld - | sudo tar -x -C "$work/bin"
+          docker cp "$cid":/usr/lib64 - | sudo tar -x -C "$work"
           docker rm "$cid" > /dev/null
+          sudo chown -R "$(id -u):$(id -g)" "$work"
+          chmod -R u+rwX "$work"
 
           bad=0
           checked=0
