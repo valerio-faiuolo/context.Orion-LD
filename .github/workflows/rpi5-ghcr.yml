@@ -1,0 +1,116 @@
+name: Raspberry Pi 5 image (ghcr.io)
+
+# Builds Orion-LD for linux/arm64 (Raspberry Pi 5 and any other arm64 host) natively on a
+# GitHub arm64 runner and pushes it to ghcr.io.
+#
+# Page-size compatibility: everything compiled from source is linked with
+# -z max-page-size=0x10000, so the ELF segments are 64K aligned and load on 4K, 16K
+# (Raspberry Pi OS kernel_2712 on the Pi 5) and 64K page kernels. A gate step verifies it.
+
+on:
+  push:
+    branches:
+      - active
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  OWNER: valerio-faiuolo          # ghcr.io requires lowercase
+  VERSION: 1.14.0
+  EXTRA_LDFLAGS: -Wl,-z,max-page-size=0x10000
+
+jobs:
+  build-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push base image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile-ubi-base
+          platforms: linux/arm64
+          push: true
+          build-args: |
+            EXTRA_LDFLAGS=${{ env.EXTRA_LDFLAGS }}
+          tags: ${{ env.REGISTRY }}/${{ env.OWNER }}/orion-ld-base:${{ env.VERSION }}-arm64
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=orion-ld-base-arm64
+          cache-to: type=gha,scope=orion-ld-base-arm64,mode=max
+
+      # Built and loaded locally first: it is pushed only if the gate below passes
+      - name: Build orion-ld image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile-ubi
+          platforms: linux/arm64
+          push: false
+          load: true
+          build-args: |
+            EXTRA_LDFLAGS=${{ env.EXTRA_LDFLAGS }}
+          build-contexts: |
+            fiware/orion-ld-base=docker-image://${{ env.REGISTRY }}/${{ env.OWNER }}/orion-ld-base:${{ env.VERSION }}-arm64
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.OWNER }}/orion-ld:${{ env.VERSION }}
+            ${{ env.REGISTRY }}/${{ env.OWNER }}/orion-ld:${{ env.VERSION }}-arm64
+            ${{ env.REGISTRY }}/${{ env.OWNER }}/orion-ld:${{ env.VERSION }}-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ env.VERSION }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Page-size gate (ELF LOAD alignment >= 64K) and smoke test
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.OWNER }}/orion-ld:${{ env.VERSION }}-${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          echo "::group::Smoke test"
+          docker run --rm --entrypoint orionld "$IMAGE" -version
+          echo "::endgroup::"
+
+          work=$(mktemp -d)
+          cid=$(docker create "$IMAGE")
+          docker cp "$cid":/usr/bin/orionld "$work/orionld"
+          docker cp "$cid":/usr/lib64 "$work/lib64"
+          docker rm "$cid" > /dev/null
+
+          bad=0
+          checked=0
+          while IFS= read -r -d '' f; do
+            # only ELF files
+            head -c4 "$f" | grep -q $'\x7fELF' || continue
+            checked=$((checked+1))
+            # smallest alignment among the PT_LOAD segments
+            min=$(readelf -lW "$f" 2>/dev/null | awk '$1=="LOAD"{print $NF}' | while read -r a; do printf '%d\n' "$a"; done | sort -n | head -1)
+            [ -z "$min" ] && continue
+            if [ "$min" -lt 65536 ]; then
+              printf '::error::%s has PT_LOAD alignment 0x%x (< 0x10000): will not load on 16K/64K page kernels\n' "${f#$work/}" "$min"
+              bad=$((bad+1))
+            fi
+          done < <(find "$work" -type f -print0)
+
+          echo "Checked $checked ELF files, $bad with insufficient alignment"
+          [ "$bad" -eq 0 ]
+
+      - name: Push orion-ld image
+        run: docker push --all-tags ${{ env.REGISTRY }}/${{ env.OWNER }}/orion-ld

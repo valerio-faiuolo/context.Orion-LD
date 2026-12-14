@@ -1,6 +1,9 @@
 FROM fiware/orion-ld-base AS build-stage
 
 ARG PATH_TO_SRC='/opt/orion/'
+# Extra linker flags (e.g. -Wl,-z,max-page-size=0x10000 on arm64 so the binaries load on 4K/16K/64K page kernels)
+ARG EXTRA_LDFLAGS=""
+ENV LDFLAGS="${EXTRA_LDFLAGS}"
 
 COPY . ${PATH_TO_SRC}
 COPY ./docker/build.sh /tmp
@@ -38,7 +41,7 @@ COPY ./docker/subscription-manager.conf /etc/yum/pluginconf.d/subscription-manag
 
 RUN cd /etc/pki/rpm-gpg && \
     curl -O https://repo.almalinux.org/almalinux/RPM-GPG-KEY-AlmaLinux && \
-    yum -y --nogpgcheck install https://download.postgresql.org/pub/repos/yum/reporpms/EL-8-x86_64/pgdg-redhat-repo-latest.noarch.rpm && \
+    yum -y --nogpgcheck install https://download.postgresql.org/pub/repos/yum/reporpms/EL-8-$(uname -m)/pgdg-redhat-repo-latest.noarch.rpm && \
     dnf -y module disable postgresql && \
     yum -y --nogpgcheck install epel-release && \
     dnf config-manager --set-enabled powertools && \

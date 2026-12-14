@@ -3,6 +3,10 @@ FROM registry.access.redhat.com/ubi8/ubi
 ENV ROOT_FOLDER='/opt'
 ENV PAHO_VERSION='v1.3.1'
 
+# Extra linker flags (e.g. -Wl,-z,max-page-size=0x10000 on arm64 so the binaries load on 4K/16K/64K page kernels)
+ARG EXTRA_LDFLAGS=""
+ENV LDFLAGS="${EXTRA_LDFLAGS}"
+
 COPY ./docker/subscription-manager.conf /etc/yum/pluginconf.d/subscription-manager.conf
 COPY ./docker/*.repo /etc/yum.repos.d/
 
